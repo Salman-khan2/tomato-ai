@@ -1,0 +1,215 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tomato}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-tomato_ai}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tomato} -d ${POSTGRES_DB:-tomato_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - tomato_internal
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - tomato_internal
+
+  migrate:
+    build:
+      context: ./database
+      dockerfile: Dockerfile.migrate
+    restart: "no"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1536}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - tomato_internal
+
+  gateway:
+    build:
+      context: ./services/gateway
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      TOMATO_EVAL_MODE: ${TOMATO_EVAL_MODE:-false}
+    ports:
+      - "${GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - tomato_internal
+
+  control-plane:
+    build:
+      context: ./services/control-plane
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+    ports:
+      - "${CONTROL_PLANE_PORT:-8001}:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - tomato_internal
+
+  trace-worker:
+    build:
+      context: ./services/workers/trace_worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 15s
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      TRACE_STREAM_KEY: ${TRACE_STREAM_KEY:-tomato:traces}
+      TRACE_DLQ_KEY: ${TRACE_DLQ_KEY:-tomato:traces:dlq}
+      TRACE_CONSUMER_GROUP: ${TRACE_CONSUMER_GROUP:-tomato-trace-workers}
+      TRACE_BATCH_SIZE: ${TRACE_BATCH_SIZE:-50}
+      TRACE_MAX_RETRIES: ${TRACE_MAX_RETRIES:-3}
+      TRACE_CLAIM_IDLE_MS: ${TRACE_CLAIM_IDLE_MS:-30000}
+      TRACE_RETENTION_DAYS: ${TRACE_RETENTION_DAYS:-30}
+      TRACE_HEARTBEAT_FILE: /tmp/trace_worker_heartbeat
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/trace_worker_heartbeat && find /tmp/trace_worker_heartbeat -mmin -2 | grep -q . || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - tomato_internal
+
+  refund-agent:
+    build:
+      context: ./services/refund-agent
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai}
+      GATEWAY_URL: http://gateway:8000
+      # Dedicated team API key ONLY — NEVER pass OPENAI_API_KEY or GEMINI_API_KEY here.
+      REFUND_AGENT_API_KEY: ${REFUND_AGENT_API_KEY:-}
+      REFUND_AGENT_MODEL: ${REFUND_AGENT_MODEL:-auto}
+      REFUND_AGENT_PROMPT_NAME: ${REFUND_AGENT_PROMPT_NAME:-refund-resolution-agent}
+      REFUND_AGENT_USE_PROMPT_REGISTRY: ${REFUND_AGENT_USE_PROMPT_REGISTRY:-true}
+      REFUND_AGENT_SERVICE_TOKEN: ${REFUND_AGENT_SERVICE_TOKEN:-}
+      REFUND_AGENT_SEED_ON_STARTUP: ${REFUND_AGENT_SEED_ON_STARTUP:-true}
+      REFUND_WINDOW_DAYS: ${REFUND_WINDOW_DAYS:-30}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+    ports:
+      - "${REFUND_AGENT_PORT:-8002}:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - tomato_internal
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_CONTROL_PLANE_URL: ${NEXT_PUBLIC_CONTROL_PLANE_URL:-http://localhost:8001}
+        NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8000}
+        NEXT_PUBLIC_REFUND_AGENT_URL: ${NEXT_PUBLIC_REFUND_AGENT_URL:-http://localhost:8002}
+    restart: unless-stopped
+    environment:
+      FRONTEND_API_URL: ${FRONTEND_API_URL:-http://localhost:8001}
+      NEXT_PUBLIC_CONTROL_PLANE_URL: ${NEXT_PUBLIC_CONTROL_PLANE_URL:-http://localhost:8001}
+      NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8000}
+      NEXT_PUBLIC_REFUND_AGENT_URL: ${NEXT_PUBLIC_REFUND_AGENT_URL:-http://localhost:8002}
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      control-plane:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - tomato_internal
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  tomato_internal:
+    driver: bridge
