@@ -2,69 +2,78 @@
 
 An internal, OpenAI-compatible LLM gateway and control plane for **40 product teams**.
 
-> **Current Status:** All mandatory milestones M1–M8 implemented. A dedicated one-shot `migrate` service (`alembic upgrade head`, `0001` → `0007`) and schema-aware `/health/ready` checks are now wired into `docker-compose.yml`. Run `docker compose up -d --build` to apply migrations cleanly without dropping volumes, then set `REFUND_AGENT_API_KEY` to enable Refund Agent LLM calls via Gateway (see `IMPLEMENTATION_STATUS.md`).
+> **Current Status:** All mandatory milestones **M1–M8** are implemented and tested locally, with a zero-cost Render Blueprint (`render.yaml`) and secure server-side Refund Agent proxy. See **[ARCHITECTURE.md](./ARCHITECTURE.md)** for the full technical design, Mermaid diagrams, implementation maturity matrix, and known limitations.
 
 ---
 
 ## Architecture
 
-```text
-Product Teams ──Bearer API Key──► Gateway (:8000) ──► OpenAI API
-                                     │             └─► Google Gemini (OpenAI-compatible API)
-                                     ├──► PostgreSQL (pgvector image, internal network only)
-                                     └──► Redis (internal network only)
+For detailed component architecture, Mermaid sequence/flow diagrams, database schema, security boundaries, and trade-offs, read **[ARCHITECTURE.md](./ARCHITECTURE.md)**.
 
-Admin Console (:3000) ──────────► Control Plane (:8001)
-                                     ├──► PostgreSQL
-                                     └──► Redis
+```text
+Browser / Admin UI (:3000)
+  ├── /api/demo-auth/* & /api/refund-agent/[...path] ──(X-Service-Token)──► Refund Agent (:8002)
+  ├── Direct API ──────────────────────────────────────────────────────────► Control Plane (:8001)
+  └── Health / Status ─────────────────────────────────────────────────────► Gateway (:8000)
+
+Product Teams / Refund Agent / Control Plane Evals
+  └── Bearer API Key ──► Gateway (:8000) ──► OpenAI / Google Gemini
+                              ├──► PostgreSQL 16 + pgvector (private)
+                              └──► Redis 7 / Key Value (RL, CB, Streams — private)
+                                        └──► Trace Worker ──► PostgreSQL
 ```
+
+### Service & API Documentation Links
+
+| Surface | Local Development URL | Render Deployment URL Pattern |
+| --- | --- | --- |
+| **Frontend Admin Dashboard** | `http://localhost:3000` | `https://<your-frontend>.onrender.com` |
+| **Gateway Swagger UI (OpenAPI)** | `http://localhost:8000/docs` | `https://<your-gateway>.onrender.com/docs` |
+| **Control Plane Swagger UI** | `http://localhost:8001/docs` | `https://<your-control-plane>.onrender.com/docs` |
+| **Refund Agent Swagger UI** | `http://localhost:8002/docs` | `https://<your-refund-agent>.onrender.com/docs` |
+
+> Replace `<your-*.onrender.com>` with the exact URLs assigned to your services in the Render Dashboard (see [docs/RENDER_DEPLOYMENT.md](./docs/RENDER_DEPLOYMENT.md)).
 
 ### Repository Structure
 
 ```text
 TomatoAI/
 ├── services/
-│   ├── gateway/            # FastAPI LLM gateway (/v1/chat/completions, /health)
+│   ├── gateway/            # FastAPI LLM gateway (M1–M7 pipeline, /v1/chat/completions)
 │   │   ├── app/
-│   │   │   ├── api/        # HTTP route handlers (chat, health)
-│   │   │   ├── core/       # Config, DB, Redis, ORM models, schemas, security, logging
-│   │   │   ├── providers/  # Modular LLMProvider interface, OpenAI & Gemini adapters
-│   │   │   ├── middleware/ # Bearer API key authentication (SHA-256 verification)
-│   │   │   ├── routing/    # M1 provider selection (explicit models & model="auto")
-│   │   │   ├── cache/      # Reserved for M2+
-│   │   │   ├── guardrails/ # Reserved for M2+
-│   │   │   └── accounting/ # Reserved for M2+
+│   │   │   ├── api/        # chat, health, flag-gated eval_hooks
+│   │   │   ├── core/       # config, database, redis_client, models, schemas, security, logging
+│   │   │   ├── providers/  # LLMProvider interface, OpenAI & Gemini adapters
+│   │   │   ├── middleware/ # Bearer SHA-256 auth, Redis Lua RPM rate limiter
+│   │   │   ├── routing/    # Policy engine, retries, failover, Redis circuit breaker
+│   │   │   ├── cache/      # Embeddings, eligibility, pgvector store, SSE replay
+│   │   │   ├── guardrails/ # PII redaction, blocked topics, injection, JSON schema repair
+│   │   │   ├── accounting/ # Pricing registry, token usage, atomic budget reservations
+│   │   │   ├── prompts/    # Safe {{var}} template resolver
+│   │   │   └── observability/ # Non-blocking Redis Streams trace producer
 │   │   ├── tests/
-│   │   ├── requirements.txt
 │   │   └── Dockerfile
-│   ├── control-plane/      # FastAPI admin service (teams, policies, API keys)
-│   │   ├── app/
-│   │   │   ├── core/       # Config, DB, Redis, ORM models, secure key generation
-│   │   │   ├── teams/      # POST/GET /api/teams, GET /api/teams/{team_id}
-│   │   │   ├── api_keys/   # POST/GET /api/teams/{team_id}/keys, revoke
-│   │   │   ├── policies/   # Reserved for M2+
-│   │   │   ├── prompts/    # Reserved for M3+
-│   │   │   └── evaluations/# Reserved for M4+
+│   ├── control-plane/      # FastAPI admin, analytics & evaluation runner (:8001)
+│   │   ├── app/            # teams, api_keys, policies, budgets, cache, guardrails, prompts, evaluations, observability
 │   │   ├── tests/
-│   │   ├── requirements.txt
 │   │   └── Dockerfile
-│   ├── workers/            # Reserved (trace_worker, eval_runner)
-│   └── refund-agent/       # Reserved for future milestone
-├── frontend/               # Next.js + TypeScript + Tailwind CSS admin dashboard
-├── database/
-│   ├── alembic.ini
-│   ├── init/               # Enables pgvector extension on Postgres bootstrap
-│   ├── migrations/         # Repeatable Alembic async migrations
-│   └── seed/               # Reserved for future milestone seeds
-├── tests/
-│   ├── integration/        # End-to-end M1 flow (Alembic -> CP -> Gateway -> revoke)
-│   ├── chaos/              # Reserved for M2+
-│   └── load/               # Reserved for M2+
+│   ├── workers/
+│   │   ├── trace_worker/   # Async Redis Streams -> PostgreSQL worker
+│   │   └── eval_runner/    # Reserved (evals currently execute inside Control Plane)
+│   └── refund-agent/       # Gateway-only M8 reference agent (:8002, zero provider SDKs)
+│       ├── app/            # policy, service, agent, seed, prompt_template, eval_dataset
+│       ├── tools/          # Explicit allowlist of 5 Pydantic-validated tools
+│       └── Dockerfile
+├── frontend/               # Next.js 15.5.31 + TypeScript + Tailwind + server-side proxy
+├── database/               # alembic.ini, Dockerfile.migrate, 0001–0007 migrations, pgvector init
+├── tests/integration/      # End-to-end M1–M8 & PG/pgvector integration tests
+├── docs/RENDER_DEPLOYMENT.md
 ├── docker-compose.yml
+├── render.yaml
 ├── .env.example
 ├── .gitignore
-├── README.md
-└── IMPLEMENTATION_STATUS.md
+├── ARCHITECTURE.md
+└── README.md
 ```
 
 ---
@@ -592,4 +601,10 @@ Standalone service under `services/refund-agent/` demonstrating a production-sty
 - `REFUND_AGENT_PORT=8002`, `REFUND_AGENT_API_KEY=` (team key only), `REFUND_AGENT_MODEL=auto`
 - `REFUND_AGENT_PROMPT_NAME=refund-resolution-agent`, `REFUND_AGENT_USE_PROMPT_REGISTRY=true`
 - `REFUND_AGENT_SERVICE_TOKEN=`, `REFUND_AGENT_SEED_ON_STARTUP=true`, `REFUND_WINDOW_DAYS=30`
-- `NEXT_PUBLIC_REFUND_AGENT_URL=http://localhost:8002`
+- Frontend server-only proxy vars: `REFUND_AGENT_URL` (e.g. `http://refund-agent:8002` in Compose), `REFUND_AGENT_SERVICE_TOKEN`, `DEMO_ACCESS_CODE`, `DEMO_SESSION_SECRET` (never prefixed with `NEXT_PUBLIC_`).
+
+---
+
+## Deploying to Render
+
+Use the root-level [`render.yaml`](./render.yaml) Blueprint for a zero-cost initial deployment (`plan: free` on all active resources; `tomato-trace-worker` disabled by default). See **[docs/RENDER_DEPLOYMENT.md](./docs/RENDER_DEPLOYMENT.md)** for full instructions, one-time Alembic migrations, public URL wiring, demo passcode setup, and troubleshooting.
