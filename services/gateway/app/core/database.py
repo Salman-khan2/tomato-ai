@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
@@ -16,19 +17,34 @@ from sqlalchemy.ext.asyncio import (
 from app.core.config import Settings
 
 
+def _normalize_database_url(url: str) -> str:
+    """Normalize Render postgres:// / postgresql:// URLs and sslmode for asyncpg."""
+    normalized = url.strip()
+    if normalized.startswith("postgres://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgres://") :]
+    elif normalized.startswith("postgresql://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgresql://") :]
+    if normalized.startswith("postgresql+asyncpg://") and "sslmode=" in normalized:
+        parts = urlsplit(normalized)
+        query = [(k if k != "sslmode" else "ssl", v) for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+        normalized = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    return normalized
+
+
 class DatabaseManager:
     """Owns the async SQLAlchemy engine and session factory."""
 
     def __init__(self, settings: Settings) -> None:
+        db_url = _normalize_database_url(settings.database_url)
         engine_kwargs: dict[str, Any] = {
             "pool_pre_ping": True,
             "future": True,
         }
-        if not settings.database_url.startswith("sqlite"):
+        if not db_url.startswith("sqlite"):
             engine_kwargs["pool_size"] = settings.db_pool_size
             engine_kwargs["max_overflow"] = settings.db_max_overflow
 
-        self.engine: AsyncEngine = create_async_engine(settings.database_url, **engine_kwargs)
+        self.engine: AsyncEngine = create_async_engine(db_url, **engine_kwargs)
         self.session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
             bind=self.engine,
             class_=AsyncSession,

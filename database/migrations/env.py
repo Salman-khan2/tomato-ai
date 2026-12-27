@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from logging.config import fileConfig
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from alembic import context
 from sqlalchemy import pool
@@ -20,7 +21,16 @@ if config.config_file_name is not None:
 x_args = context.get_x_argument(as_dictionary=True)
 database_url = x_args.get("db_url") or os.getenv("DATABASE_URL")
 if database_url:
-    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
+    normalized = database_url.strip()
+    if normalized.startswith("postgres://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgres://") :]
+    elif normalized.startswith("postgresql://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgresql://") :]
+    if normalized.startswith("postgresql+asyncpg://") and "sslmode=" in normalized:
+        parts = urlsplit(normalized)
+        query = [(k if k != "sslmode" else "ssl", v) for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+        normalized = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    config.set_main_option("sqlalchemy.url", normalized.replace("%", "%%"))
 
 # Explicit, self-contained migrations are maintained in database/migrations/versions/.
 target_metadata = None

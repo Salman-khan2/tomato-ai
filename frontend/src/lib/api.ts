@@ -204,9 +204,20 @@ export interface ApiKeyCreatedResponse extends ApiKeyMetadata {
   api_key: string;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
     ...init,
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
       ...init?.headers,
@@ -226,7 +237,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep default error message when response body is not JSON.
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
   return response.json() as Promise<T>;
 }
@@ -877,8 +888,9 @@ export function getQueueHealth() {
 // M8: Refund Resolution Reference Agent (simulated demo — no real payments)
 // =============================================================================
 
-export const REFUND_AGENT_URL =
-  process.env.NEXT_PUBLIC_REFUND_AGENT_URL ?? "http://localhost:8002";
+// All browser requests go through the same-origin Next.js server-side proxy so
+// server-only upstream URL and authentication token are never exposed to clients.
+const REFUND_AGENT_PROXY_BASE = "/api/refund-agent";
 
 export interface DemoCustomer {
   customer_id: string;
@@ -961,13 +973,30 @@ export interface RefundChatResponse {
   is_simulated: boolean;
 }
 
+export function getDemoAuthSession() {
+  return fetchJson<{ authenticated: boolean; configured: boolean }>("/api/demo-auth/session");
+}
+
+export function loginDemoAccess(passcode: string) {
+  return fetchJson<{ authenticated: boolean }>("/api/demo-auth/login", {
+    method: "POST",
+    body: JSON.stringify({ passcode }),
+  });
+}
+
+export function logoutDemoAccess() {
+  return fetchJson<{ authenticated: boolean }>("/api/demo-auth/logout", {
+    method: "POST",
+  });
+}
+
 export function listDemoCustomers() {
-  return fetchJson<DemoCustomer[]>(`${REFUND_AGENT_URL}/api/customers`);
+  return fetchJson<DemoCustomer[]>(`${REFUND_AGENT_PROXY_BASE}/customers`);
 }
 
 export function listCustomerOrders(customerId: string) {
   return fetchJson<DemoOrder[]>(
-    `${REFUND_AGENT_URL}/api/customers/${encodeURIComponent(customerId)}/orders`
+    `${REFUND_AGENT_PROXY_BASE}/customers/${encodeURIComponent(customerId)}/orders`
   );
 }
 
@@ -977,7 +1006,7 @@ export function checkRefundEligibility(
   requestedAmount?: number
 ) {
   return fetchJson<EligibilityDecision>(
-    `${REFUND_AGENT_URL}/api/orders/${encodeURIComponent(orderId)}/check-eligibility`,
+    `${REFUND_AGENT_PROXY_BASE}/orders/${encodeURIComponent(orderId)}/check-eligibility`,
     {
       method: "POST",
       body: JSON.stringify({
@@ -999,7 +1028,7 @@ export function createSimulatedRefund(
   }
 ) {
   return fetchJson<DemoRefund>(
-    `${REFUND_AGENT_URL}/api/orders/${encodeURIComponent(orderId)}/refunds`,
+    `${REFUND_AGENT_PROXY_BASE}/orders/${encodeURIComponent(orderId)}/refunds`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -1013,7 +1042,7 @@ export function simulateRefundProcessing(
   note?: string
 ) {
   return fetchJson<DemoRefund>(
-    `${REFUND_AGENT_URL}/api/refunds/${encodeURIComponent(refundId)}/simulate-processing`,
+    `${REFUND_AGENT_PROXY_BASE}/refunds/${encodeURIComponent(refundId)}/simulate-processing`,
     {
       method: "POST",
       body: JSON.stringify({ target_status: targetStatus, note: note ?? "" }),
@@ -1027,7 +1056,7 @@ export function sendRefundAgentChat(payload: {
   confirm_refund?: boolean;
   session_id?: string;
 }) {
-  return fetchJson<RefundChatResponse>(`${REFUND_AGENT_URL}/api/chat`, {
+  return fetchJson<RefundChatResponse>(`${REFUND_AGENT_PROXY_BASE}/chat`, {
     method: "POST",
     body: JSON.stringify(payload),
   });

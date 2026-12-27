@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import redis.asyncio as aioredis
 from sqlalchemy import delete
@@ -424,7 +425,15 @@ async def _main() -> None:
     database_url = os.getenv(
         "DATABASE_URL",
         "postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai",
-    )
+    ).strip()
+    if database_url.startswith("postgres://"):
+        database_url = "postgresql+asyncpg://" + database_url[len("postgres://") :]
+    elif database_url.startswith("postgresql://"):
+        database_url = "postgresql+asyncpg://" + database_url[len("postgresql://") :]
+    if database_url.startswith("postgresql+asyncpg://") and "sslmode=" in database_url:
+        parts = urlsplit(database_url)
+        query = [(k if k != "sslmode" else "ssl", v) for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+        database_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
     redis_url = os.getenv("REDIS_URL", "redis://redis:6379/0")
     engine = create_async_engine(database_url, pool_pre_ping=True)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)

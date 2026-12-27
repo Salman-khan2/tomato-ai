@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  Lock,
   MessageSquareHeart,
   RefreshCw,
   Search,
@@ -13,10 +14,14 @@ import {
   Wrench,
 } from "lucide-react";
 import {
+  ApiError,
   checkRefundEligibility,
   createSimulatedRefund,
+  getDemoAuthSession,
   listCustomerOrders,
   listDemoCustomers,
+  loginDemoAccess,
+  logoutDemoAccess,
   sendRefundAgentChat,
   simulateRefundProcessing,
   type DemoCustomer,
@@ -60,9 +65,27 @@ export default function RefundAgentPage() {
   const [submittingRefund, setSubmittingRefund] = useState(false);
   const [simulatingId, setSimulatingId] = useState<string | null>(null);
 
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authConfigured, setAuthConfigured] = useState(true);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [passcode, setPasscode] = useState("");
+  const [unlocking, setUnlocking] = useState(false);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const handlePossibleAuthError = useCallback((err: unknown): boolean => {
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthenticated(false);
+      setCustomers([]);
+      setOrders([]);
+      setSelectedOrder(null);
+      setError("Demo session expired or missing. Enter the demo access code to continue.");
+      return true;
+    }
+    return false;
+  }, []);
 
   const loadCustomers = useCallback(async () => {
     setLoading(true);
@@ -72,11 +95,13 @@ export default function RefundAgentPage() {
       setCustomers(data);
       if (data.length > 0) setSelectedCustomerId((prev) => prev || data[0].customer_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not reach Refund Agent service.");
+      if (!handlePossibleAuthError(err)) {
+        setError(err instanceof Error ? err.message : "Could not reach Refund Agent service.");
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [handlePossibleAuthError]);
 
   const loadOrders = useCallback(async (customerId: string) => {
     if (!customerId) return;
@@ -88,23 +113,81 @@ export default function RefundAgentPage() {
         prev ? data.find((o) => o.order_id === prev.order_id) ?? data[0] ?? null : data[0] ?? null
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load customer orders.");
+      if (!handlePossibleAuthError(err)) {
+        setError(err instanceof Error ? err.message : "Could not load customer orders.");
+      }
     }
+  }, [handlePossibleAuthError]);
+
+  useEffect(() => {
+    let active = true;
+    void getDemoAuthSession()
+      .then((res) => {
+        if (!active) return;
+        setAuthConfigured(res.configured);
+        setAuthenticated(res.authenticated);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthenticated(false);
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
-    void loadCustomers();
-  }, [loadCustomers]);
+    if (authChecked && authenticated) {
+      void loadCustomers();
+    } else if (authChecked) {
+      setLoading(false);
+    }
+  }, [authChecked, authenticated, loadCustomers]);
 
   useEffect(() => {
-    if (selectedCustomerId) {
+    if (authenticated && selectedCustomerId) {
       setEligibility(null);
       setPendingRefund(null);
       setMessages([]);
       setNotice(null);
       void loadOrders(selectedCustomerId);
     }
-  }, [selectedCustomerId, loadOrders]);
+  }, [authenticated, selectedCustomerId, loadOrders]);
+
+  const handleUnlock = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!passcode.trim() || unlocking) return;
+    setUnlocking(true);
+    setError(null);
+    try {
+      await loginDemoAccess(passcode.trim());
+      setPasscode("");
+      setAuthenticated(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Invalid demo access code.");
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
+  const handleLock = async () => {
+    try {
+      await logoutDemoAccess();
+    } finally {
+      setAuthenticated(false);
+      setCustomers([]);
+      setSelectedCustomerId("");
+      setOrders([]);
+      setSelectedOrder(null);
+      setMessages([]);
+      setPendingRefund(null);
+      setEligibility(null);
+      setNotice(null);
+    }
+  };
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -227,13 +310,70 @@ export default function RefundAgentPage() {
             variant="outline"
             size="sm"
             onClick={() => void loadOrders(selectedCustomerId)}
-            disabled={!selectedCustomerId}
+            disabled={!authenticated || !selectedCustomerId}
           >
             <RefreshCw className="mr-2 h-3.5 w-3.5" />
             Refresh
           </Button>
+          {authenticated ? (
+            <Button variant="outline" size="sm" onClick={() => void handleLock()}>
+              <Lock className="mr-2 h-3.5 w-3.5" />
+              Lock Demo
+            </Button>
+          ) : null}
         </div>
       </div>
+
+      {!authChecked ? (
+        <Card>
+          <CardContent className="py-8 text-center text-sm text-muted-foreground">
+            Checking demo access session...
+          </CardContent>
+        </Card>
+      ) : !authenticated ? (
+        <Card className="mx-auto max-w-md">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-lg">
+              <Lock className="h-4 w-4" />
+              Protected Refund Agent Demo
+            </CardTitle>
+            <CardDescription>
+              {authConfigured
+                ? "Enter the server-configured demo access code to unlock customer orders, refund simulations, and chat."
+                : "Demo access authentication is not configured on the server yet. Set the required server environment variables and redeploy."}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {error ? (
+              <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+                {error}
+              </div>
+            ) : null}
+            <form onSubmit={(e) => void handleUnlock(e)} className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="demo-passcode">Demo Access Code</Label>
+                <Input
+                  id="demo-passcode"
+                  type="password"
+                  autoComplete="off"
+                  value={passcode}
+                  onChange={(e) => setPasscode(e.target.value)}
+                  placeholder="Enter access code"
+                  disabled={!authConfigured || unlocking}
+                />
+              </div>
+              <Button
+                type="submit"
+                className="w-full"
+                disabled={!authConfigured || !passcode.trim() || unlocking}
+              >
+                {unlocking ? "Verifying..." : "Unlock Refund Agent"}
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      ) : (
+      <>
 
       {error ? (
         <Card className="border-red-200 bg-red-50">
@@ -529,6 +669,8 @@ export default function RefundAgentPage() {
             ) : null}
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

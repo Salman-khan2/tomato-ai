@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -10,13 +11,28 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.config import Settings
 
 
+def _normalize_database_url(url: str) -> str:
+    """Normalize Render postgres:// / postgresql:// URLs and sslmode for asyncpg."""
+    normalized = url.strip()
+    if normalized.startswith("postgres://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgres://") :]
+    elif normalized.startswith("postgresql://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgresql://") :]
+    if normalized.startswith("postgresql+asyncpg://") and "sslmode=" in normalized:
+        parts = urlsplit(normalized)
+        query = [(k if k != "sslmode" else "ssl", v) for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+        normalized = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    return normalized
+
+
 class DatabaseManager:
     def __init__(self, settings: Settings) -> None:
+        db_url = _normalize_database_url(settings.database_url)
         engine_kwargs: dict = {"pool_pre_ping": True}
-        if not settings.database_url.startswith("sqlite"):
+        if not db_url.startswith("sqlite"):
             engine_kwargs["pool_size"] = 5
             engine_kwargs["max_overflow"] = 10
-        self.engine = create_async_engine(settings.database_url, **engine_kwargs)
+        self.engine = create_async_engine(db_url, **engine_kwargs)
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def session(self) -> AsyncIterator[AsyncSession]:

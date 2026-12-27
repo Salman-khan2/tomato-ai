@@ -1,0 +1,328 @@
+# =============================================================================
+# Tomato AI Platform — Zero-Cost Initial Render Blueprint (render.yaml)
+#
+# All ACTIVE resources below use plan: free ($0/mo base Render cost; LLM API
+# token usage is billed separately by OpenAI / Google Gemini).
+#
+# Architecture notes:
+# - Region: all active resources share "oregon".
+# - Private data stores: tomato-postgres and tomato-redis set ipAllowList: []
+#   so neither is publicly exposed.
+# - Public HTTPS service-to-service URLs: Control Plane, Refund Agent, and
+#   Frontend are configured via sync: false public https://*.onrender.com URLs
+#   (rather than relying on free-service-to-free-service private networking).
+# - Dynamic $PORT binding: no explicit PORT overrides are set here; every Web
+#   Service binds to 0.0.0.0 and honors Render's assigned PORT automatically.
+# - One-time migrations: run Alembic (0001 -> 0007) once manually after
+#   tomato-postgres is provisioned. Web services use liveness /health so the
+#   initial deploy succeeds before migrations run; verify /health/ready after.
+# - Async trace worker (tomato-trace-worker) is DISABLED (commented out below)
+#   because Render has no free tier for Background Workers (starter ≈ $7/mo).
+#   Redis Stream settings and TRACE_REDIS_MODE=best_effort remain intact so
+#   Gateway requests continue normally without a running worker.
+#
+# See docs/RENDER_DEPLOYMENT.md for full setup, migration, and troubleshooting.
+# =============================================================================
+
+databases:
+  - name: tomato-postgres
+    plan: free # 256 MB RAM, 1 GB disk, EXPIRES AFTER 30 DAYS. Upgrade for persistence.
+    region: oregon
+    databaseName: tomato_ai
+    user: tomato
+    postgresMajorVersion: "16"
+    # Private only — temporarily add your IP in Render Dashboard ONLY during one-time migrations.
+    ipAllowList: []
+
+services:
+  # ---------------------------------------------------------------------------
+  # 1. Render Key Value (Redis-compatible) — private internal network only
+  # ---------------------------------------------------------------------------
+  - type: keyvalue
+    name: tomato-redis
+    plan: free # ~25 MB RAM, ephemeral storage. Keep TRACE_STREAM_MAXLEN bounded in production.
+    region: oregon
+    # Never evict stream entries silently under memory pressure.
+    maxmemoryPolicy: noeviction
+    # Empty list restricts access strictly to internal Render services.
+    ipAllowList: []
+
+  # ---------------------------------------------------------------------------
+  # 2. Gateway Web Service (OpenAI-compatible API, M1–M7 pipeline)
+  # ---------------------------------------------------------------------------
+  - type: web
+    name: tomato-gateway
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerContext: ./services/gateway
+    dockerfilePath: ./services/gateway/Dockerfile
+    # Liveness probe so initial deploy succeeds before one-time Alembic migrations run.
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: TOMATO_EVAL_MODE
+        value: "false"
+      - key: CHAOS_HOOK_ENABLED
+        value: "false"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-postgres
+          property: connectionString
+      - key: DB_POOL_SIZE
+        value: "4"
+      - key: DB_MAX_OVERFLOW
+        value: "6"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-redis
+          property: connectionString
+      - key: DEFAULT_PROVIDER
+        value: openai
+      - key: OPENAI_MODEL
+        value: gpt-5.4-mini
+      - key: OPENAI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_BASE_URL
+        value: https://generativelanguage.googleapis.com/v1beta/openai/
+      - key: ROUTING_FALLBACK_ENABLED
+        value: "true"
+      - key: ROUTING_MAX_RETRIES
+        value: "2"
+      - key: ROUTING_QUALITY_SCORES
+        value: openai=92,gemini=88,gpt-5.4-mini=93,gpt-5-nano=82,gemini-3.5-flash-lite=89,gemini-2.5-flash-lite=85
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_FAIL_MODE
+        value: open
+      - key: BUDGET_ENFORCEMENT_ENABLED
+        value: "true"
+      - key: MODEL_PRICING_JSON
+        value: '{"openai/gpt-5.4-mini":{"input_per_1m_inr":"69.60","output_per_1m_inr":"417.60","source":"openai_api_usd_0.75_4.50_fx_92.80_2026-12","verified":true},"openai/gpt-5-nano":{"input_per_1m_inr":"4.64","output_per_1m_inr":"37.12","source":"openai_api_usd_0.05_0.40_fx_92.80_2026-12","verified":true},"gemini/gemini-3.5-flash-lite":{"input_per_1m_inr":"27.84","output_per_1m_inr":"232.00","source":"google_gemini_api_usd_0.30_2.50_fx_92.80_2026-12","verified":true},"gemini/gemini-2.5-flash-lite":{"input_per_1m_inr":"9.28","output_per_1m_inr":"37.12","source":"google_gemini_api_usd_0.10_0.40_fx_92.80_2026-12","verified":true}}'
+      - key: SEMANTIC_CACHE_ENABLED
+        value: "true"
+      - key: EMBEDDING_MODEL
+        value: text-embedding-3-small
+      - key: EMBEDDING_DIMENSIONS
+        value: "1536"
+      # Redis Stream trace pipeline preserved; best_effort keeps Gateway serving without a worker.
+      - key: TRACE_ENABLED
+        value: "true"
+      - key: TRACE_STREAM_KEY
+        value: tomato:traces
+      - key: TRACE_STREAM_MAXLEN
+        value: "50000"
+      - key: TRACE_DLQ_KEY
+        value: tomato:traces:dlq
+      - key: TRACE_REDIS_MODE
+        value: best_effort
+      - key: TRACE_RETENTION_DAYS
+        value: "30"
+      # Manual secrets & deployment-specific public URLs (never hardcoded)
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: EMBEDDING_API_KEY
+        sync: false
+      # Exact deployed frontend origin, e.g. https://<your-frontend>.onrender.com (no trailing slash)
+      - key: CORS_ORIGINS
+        sync: false
+
+  # ---------------------------------------------------------------------------
+  # 3. Control Plane Web Service (Teams, Keys, Budgets, Prompts, Evals, Traces)
+  # ---------------------------------------------------------------------------
+  - type: web
+    name: tomato-control-plane
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerContext: ./services/control-plane
+    dockerfilePath: ./services/control-plane/Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-postgres
+          property: connectionString
+      - key: DB_POOL_SIZE
+        value: "4"
+      - key: DB_MAX_OVERFLOW
+        value: "6"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-redis
+          property: connectionString
+      - key: DEFAULT_PROVIDER
+        value: openai
+      - key: OPENAI_MODEL
+        value: gpt-5.4-mini
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: TRACE_STREAM_KEY
+        value: tomato:traces
+      - key: TRACE_DLQ_KEY
+        value: tomato:traces:dlq
+      - key: TRACE_CONSUMER_GROUP
+        value: tomato-trace-workers
+      - key: TRACE_RETENTION_DAYS
+        value: "30"
+      # Public HTTPS Gateway URL, e.g. https://<tomato-gateway>.onrender.com (no trailing slash)
+      - key: GATEWAY_URL
+        sync: false
+      # Exact deployed frontend origin, e.g. https://<tomato-frontend>.onrender.com (no trailing slash)
+      - key: CORS_ORIGINS
+        sync: false
+      # Optional: enables Control Plane eval runner without per-request API key header
+      - key: EVAL_GATEWAY_API_KEY
+        sync: false
+      # Optional: used only for non-secret configured status flags (never sent to frontend)
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+
+  # ---------------------------------------------------------------------------
+  # 4. Refund Agent Web Service (M8 — Gateway-only, NO provider API keys!)
+  # ---------------------------------------------------------------------------
+  - type: web
+    name: tomato-refund-agent
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerContext: ./services/refund-agent
+    dockerfilePath: ./services/refund-agent/Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-postgres
+          property: connectionString
+      - key: REFUND_AGENT_MODEL
+        value: auto
+      - key: REFUND_AGENT_PROMPT_NAME
+        value: refund-resolution-agent
+      - key: REFUND_AGENT_USE_PROMPT_REGISTRY
+        value: "true"
+      - key: REFUND_AGENT_SEED_ON_STARTUP
+        value: "true"
+      - key: REFUND_WINDOW_DAYS
+        value: "30"
+      # Public HTTPS Gateway URL, e.g. https://<tomato-gateway>.onrender.com (no trailing slash)
+      - key: GATEWAY_URL
+        sync: false
+      # Dedicated team API key created via Control Plane (NEVER put OpenAI/Gemini keys here)
+      - key: REFUND_AGENT_API_KEY
+        sync: false
+      # REQUIRED when ENVIRONMENT=production (service returns 503 if unset)
+      - key: REFUND_AGENT_SERVICE_TOKEN
+        sync: false
+      # Exact deployed frontend origin, e.g. https://<tomato-frontend>.onrender.com (no trailing slash)
+      - key: CORS_ORIGINS
+        sync: false
+
+  # ---------------------------------------------------------------------------
+  # 5. Frontend Web Service (Next.js 15 standalone admin dashboard)
+  #    - NEXT_PUBLIC_* vars are baked into the client bundle at BUILD time.
+  #      Set them and trigger Manual Deploy -> "Clear build cache & deploy".
+  #    - REFUND_AGENT_URL and REFUND_AGENT_SERVICE_TOKEN are SERVER-ONLY runtime
+  #      variables used by src/app/api/refund-agent/[...path]/route.ts (never
+  #      prefixed with NEXT_PUBLIC_ and never exposed to browser JavaScript).
+  # ---------------------------------------------------------------------------
+  - type: web
+    name: tomato-frontend
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerContext: ./frontend
+    dockerfilePath: ./frontend/Dockerfile
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      # Public HTTPS Control Plane URL, e.g. https://<tomato-control-plane>.onrender.com
+      - key: FRONTEND_API_URL
+        sync: false
+      # Public HTTPS Control Plane URL, e.g. https://<tomato-control-plane>.onrender.com
+      - key: NEXT_PUBLIC_CONTROL_PLANE_URL
+        sync: false
+      # Public HTTPS Gateway URL, e.g. https://<tomato-gateway>.onrender.com
+      - key: NEXT_PUBLIC_GATEWAY_URL
+        sync: false
+      # Server-only public HTTPS Refund Agent URL, e.g. https://<tomato-refund-agent>.onrender.com
+      - key: REFUND_AGENT_URL
+        sync: false
+      # Server-only secret matching REFUND_AGENT_SERVICE_TOKEN on tomato-refund-agent
+      - key: REFUND_AGENT_SERVICE_TOKEN
+        sync: false
+      # Server-only demo access passcode protecting all /api/refund-agent/* proxy routes
+      - key: DEMO_ACCESS_CODE
+        sync: false
+      # Server-only HMAC secret for signing HttpOnly demo session cookies
+      - key: DEMO_SESSION_SECRET
+        generateValue: true
+
+  # ---------------------------------------------------------------------------
+  # 6. OPTIONAL (DISABLED FOR $0 DEPLOYMENT): Trace Worker Background Worker
+  #
+  #    Render does NOT offer a free tier for Background Workers (starter ≈ $7/mo).
+  #    Uncomment this block only when you are ready to enable a paid worker to
+  #    drain tomato:traces from Redis Streams into PostgreSQL for M7 Observability.
+  # ---------------------------------------------------------------------------
+  # - type: worker
+  #   name: tomato-trace-worker
+  #   runtime: docker
+  #   plan: starter
+  #   region: oregon
+  #   dockerContext: ./services/workers/trace_worker
+  #   dockerfilePath: ./services/workers/trace_worker/Dockerfile
+  #   autoDeploy: true
+  #   envVars:
+  #     - key: LOG_LEVEL
+  #       value: INFO
+  #     - key: DATABASE_URL
+  #       fromDatabase:
+  #         name: tomato-postgres
+  #         property: connectionString
+  #     - key: REDIS_URL
+  #       fromService:
+  #         type: keyvalue
+  #         name: tomato-redis
+  #         property: connectionString
+  #     - key: TRACE_STREAM_KEY
+  #       value: tomato:traces
+  #     - key: TRACE_DLQ_KEY
+  #       value: tomato:traces:dlq
+  #     - key: TRACE_CONSUMER_GROUP
+  #       value: tomato-trace-workers
+  #     - key: TRACE_BATCH_SIZE
+  #       value: "50"
+  #     - key: TRACE_MAX_RETRIES
+  #       value: "3"
+  #     - key: TRACE_CLAIM_IDLE_MS
+  #       value: "30000"
+  #     - key: TRACE_RETENTION_DAYS
+  #       value: "30"
+  #     - key: TRACE_HEARTBEAT_FILE
+  #       value: /tmp/trace_worker_heartbeat

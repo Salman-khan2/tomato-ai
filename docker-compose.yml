@@ -183,13 +183,16 @@ services:
       args:
         NEXT_PUBLIC_CONTROL_PLANE_URL: ${NEXT_PUBLIC_CONTROL_PLANE_URL:-http://localhost:8001}
         NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8000}
-        NEXT_PUBLIC_REFUND_AGENT_URL: ${NEXT_PUBLIC_REFUND_AGENT_URL:-http://localhost:8002}
     restart: unless-stopped
     environment:
       FRONTEND_API_URL: ${FRONTEND_API_URL:-http://localhost:8001}
       NEXT_PUBLIC_CONTROL_PLANE_URL: ${NEXT_PUBLIC_CONTROL_PLANE_URL:-http://localhost:8001}
       NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8000}
-      NEXT_PUBLIC_REFUND_AGENT_URL: ${NEXT_PUBLIC_REFUND_AGENT_URL:-http://localhost:8002}
+      # Server-only runtime vars for /api/refund-agent/[...path] proxy & demo auth
+      REFUND_AGENT_URL: http://refund-agent:8002
+      REFUND_AGENT_SERVICE_TOKEN: ${REFUND_AGENT_SERVICE_TOKEN:-}
+      DEMO_ACCESS_CODE: ${DEMO_ACCESS_CODE:-}
+      DEMO_SESSION_SECRET: ${DEMO_SESSION_SECRET:-dev-only-demo-session-secret-change-me}
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     depends_on:
